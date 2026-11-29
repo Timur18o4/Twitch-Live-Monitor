@@ -3,25 +3,181 @@
 
 from __future__ import annotations
 
+import base64
+import hashlib
 import json
 import logging
 import os
 import re
 import shutil
 import signal
+import socket
+import struct
 import subprocess
 import tempfile
 import threading
 import time
 from pathlib import Path
 from urllib.error import HTTPError, URLError
-from urllib.parse import urlencode
+from urllib.parse import urlencode, urlsplit
 from urllib.request import Request, urlopen
 
 LOG = logging.getLogger("twitch-live-browser")
 TOKEN_URL = "https://id.twitch.tv/oauth2/token"
 STREAMS_URL = "https://api.twitch.tv/helix/streams"
 REQUEST_TIMEOUT_SECONDS = 15
+PLAYER_STALL_SECONDS = 45
+PAGE_LOAD_TIMEOUT_SECONDS = 60
+MAX_PLAYER_RELOADS = 2
+
+
+class DevToolsConnection:
+    """Kleine WebSocket-Verbindung für Chromium DevTools ohne Zusatzpakete."""
+
+    _GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+
+    def __init__(self, websocket_url: str, timeout: float = 3.0) -> None:
+        parsed = urlsplit(websocket_url)
+        if parsed.scheme != "ws" or not parsed.hostname or not parsed.port:
+            raise RuntimeError("Ungültige Chromium-Debug-Verbindung.")
+
+        self.socket = socket.create_connection((parsed.hostname, parsed.port), timeout=timeout)
+        self.socket.settimeout(timeout)
+        self.next_id = 1
+        key = base64.b64encode(os.urandom(16)).decode("ascii")
+        path = parsed.path or "/"
+        if parsed.query:
+            path += "?" + parsed.query
+        request = (
+            f"GET {path} HTTP/1.1\r\n"
+            f"Host: localhost:{parsed.port}\r\n"
+            "Upgrade: websocket\r\n"
+            "Connection: Upgrade\r\n"
+            f"Sec-WebSocket-Key: {key}\r\n"
+            "Sec-WebSocket-Version: 13\r\n"
+            "Origin: http://localhost\r\n\r\n"
+        )
+        self.socket.sendall(request.encode("ascii"))
+        response = bytearray()
+        while b"\r\n\r\n" not in response:
+            part = self.socket.recv(1)
+            if not part or len(response) > 8192:
+                self.close()
+                raise RuntimeError("Chromium-Debug-Verbindung wurde abgelehnt.")
+            response.extend(part)
+
+        headers = response.decode("latin-1").split("\r\n")
+        if not headers or " 101 " not in f" {headers[0]} ":
+            self.close()
+            raise RuntimeError("Chromium-Debug-Verbindung wurde abgelehnt.")
+        received = {
+            name.strip().lower(): value.strip()
+            for line in headers[1:]
+            if ":" in line
+            for name, value in [line.split(":", 1)]
+        }
+        expected = base64.b64encode(
+            hashlib.sha1((key + self._GUID).encode("ascii")).digest()
+        ).decode("ascii")
+        if received.get("sec-websocket-accept") != expected:
+            self.close()
+            raise RuntimeError("Chromium-Debug-Verbindung konnte nicht geprüft werden.")
+
+    def close(self) -> None:
+        try:
+            self.socket.close()
+        except OSError:
+            pass
+
+    def __enter__(self) -> "DevToolsConnection":
+        return self
+
+    def __exit__(self, *_: object) -> None:
+        self.close()
+
+    def _send_frame(self, opcode: int, payload: bytes) -> None:
+        mask = os.urandom(4)
+        length = len(payload)
+        if length < 126:
+            header = bytes((0x80 | opcode, 0x80 | length))
+        elif length < 65536:
+            header = bytes((0x80 | opcode, 0x80 | 126)) + struct.pack("!H", length)
+        else:
+            header = bytes((0x80 | opcode, 0x80 | 127)) + struct.pack("!Q", length)
+        masked = bytes(value ^ mask[index % 4] for index, value in enumerate(payload))
+        self.socket.sendall(header + mask + masked)
+
+    def _recv_exact(self, length: int) -> bytes:
+        chunks = bytearray()
+        while len(chunks) < length:
+            part = self.socket.recv(length - len(chunks))
+            if not part:
+                raise RuntimeError("Chromium-Debug-Verbindung wurde geschlossen.")
+            chunks.extend(part)
+        return bytes(chunks)
+
+    def _receive_message(self) -> str:
+        fragments = bytearray()
+        message_opcode: int | None = None
+        while True:
+            first, second = self._recv_exact(2)
+            final = bool(first & 0x80)
+            opcode = first & 0x0F
+            masked = bool(second & 0x80)
+            length = second & 0x7F
+            if length == 126:
+                length = struct.unpack("!H", self._recv_exact(2))[0]
+            elif length == 127:
+                length = struct.unpack("!Q", self._recv_exact(8))[0]
+            mask = self._recv_exact(4) if masked else b""
+            payload = self._recv_exact(length) if length else b""
+            if masked:
+                payload = bytes(value ^ mask[index % 4] for index, value in enumerate(payload))
+
+            if opcode == 0x8:
+                raise RuntimeError("Chromium-Debug-Verbindung wurde geschlossen.")
+            if opcode == 0x9:
+                self._send_frame(0xA, payload)
+                continue
+            if opcode == 0xA:
+                continue
+            if opcode in (0x1, 0x2):
+                message_opcode = opcode
+            elif opcode != 0x0:
+                continue
+            fragments.extend(payload)
+            if final and message_opcode is not None:
+                if message_opcode != 0x1:
+                    raise RuntimeError("Chromium-Debug-Nachricht hat ein unbekanntes Format.")
+                return fragments.decode("utf-8")
+
+    def call(self, method: str, params: dict[str, object] | None = None) -> dict[str, object]:
+        command_id = self.next_id
+        self.next_id += 1
+        message: dict[str, object] = {"id": command_id, "method": method}
+        if params is not None:
+            message["params"] = params
+        self._send_frame(0x1, json.dumps(message).encode("utf-8"))
+        while True:
+            response = json.loads(self._receive_message())
+            if response.get("id") != command_id:
+                continue
+            if "error" in response:
+                raise RuntimeError("Chromium-Debug-Befehl ist fehlgeschlagen.")
+            result = response.get("result", {})
+            return result if isinstance(result, dict) else {}
+
+    def evaluate(self, expression: str) -> object:
+        result = self.call(
+            "Runtime.evaluate",
+            {"expression": expression, "returnByValue": True, "awaitPromise": True},
+        )
+        if "exceptionDetails" in result:
+            raise RuntimeError("Die Browserseite konnte nicht ausgewertet werden.")
+        remote = result.get("result", {})
+        if not isinstance(remote, dict):
+            return None
+        return remote.get("value")
 
 
 def required_setting(name: str) -> str:
@@ -267,32 +423,106 @@ class TwitchClient:
 
 
 class BrowserWindow:
+    _PAGE_STATE_SCRIPT = r"""(() => {
+        const body = document.body ? document.body.innerText : "";
+        const normalized = (value) => value.replace(/\s+/g, " ").trim().toLowerCase();
+        const warning = /intended for certain audiences|may not be appropriate for all audiences|content classification labels|content warning|mature content|mature audiences|adult content|age.?restricted|18\s*\+|over 18|must be 18|confirm your age|verify your age|ab 18 jahren|altersbeschr.nkt|nicht f.r alle zielgruppen|f.r bestimmte zielgruppen|nur f.r erwachsene/i.test(body);
+        const manualVerification = /date of birth|k-id|facial scan|identity verification|government id|altersverifizierung|geburtsdatum|gesichtsscan|ausweis/i.test(body);
+        const acceptedLabels = new Set(["start watching", "watch anyway", "zuschauen starten", "jetzt ansehen", "jetzt anschauen", "trotzdem ansehen", "weiter zum stream", "stream ansehen", "i am 18 or older", "i'm 18 or older", "i’m 18 or older", "yes, i am 18 or older", "yes, i'm 18 or older", "i am over 18", "i'm over 18", "i’m over 18", "i am 18+", "i'm 18+", "i’m 18+", "ich bin 18 oder älter", "ich bin über 18", "ich bin mindestens 18", "ja, ich bin 18+", "ja, ich bin 18 oder älter", "ja, ich bin über 18"]);
+        const startButton = Array.from(document.querySelectorAll("button, [role=button], a"))
+            .map((element) => ({
+                element,
+                label: normalized(element.innerText || element.getAttribute("aria-label") || element.textContent || ""),
+                rect: element.getBoundingClientRect()
+            }))
+            .find((entry) => acceptedLabels.has(entry.label) && entry.rect.width > 0 && entry.rect.height > 0);
+        const videos = Array.from(document.querySelectorAll("video"))
+            .map((video) => {
+                const rect = video.getBoundingClientRect();
+                return {
+                    visible: rect.width > 0 && rect.height > 0,
+                    currentTime: Number.isFinite(video.currentTime) ? video.currentTime : 0,
+                    readyState: video.readyState,
+                    paused: video.paused,
+                    ended: video.ended,
+                    error: video.error ? video.error.code : 0
+                };
+            })
+            .filter((video) => video.visible);
+        return {
+            url: location.href,
+            readyState: document.readyState,
+            warning,
+            manualVerification,
+            startButton: startButton ? startButton.label : "",
+            videos
+        };
+    })()"""
+    _CLICK_WARNING_SCRIPT = r"""(() => {
+        const body = document.body ? document.body.innerText : "";
+        const warning = /intended for certain audiences|may not be appropriate for all audiences|content classification labels|content warning|mature content|mature audiences|adult content|age.?restricted|18\s*\+|over 18|must be 18|confirm your age|verify your age|ab 18 jahren|altersbeschr.nkt|nicht f.r alle zielgruppen|f.r bestimmte zielgruppen|nur f.r erwachsene/i.test(body);
+        const manualVerification = /date of birth|k-id|facial scan|identity verification|government id|altersverifizierung|geburtsdatum|gesichtsscan|ausweis/i.test(body);
+        if (!warning || manualVerification) return "";
+        const normalized = (value) => value.replace(/\s+/g, " ").trim().toLowerCase();
+        const acceptedLabels = new Set(["start watching", "watch anyway", "zuschauen starten", "jetzt ansehen", "jetzt anschauen", "trotzdem ansehen", "weiter zum stream", "stream ansehen", "i am 18 or older", "i'm 18 or older", "i’m 18 or older", "yes, i am 18 or older", "yes, i'm 18 or older", "i am over 18", "i'm over 18", "i’m over 18", "i am 18+", "i'm 18+", "i’m 18+", "ich bin 18 oder älter", "ich bin über 18", "ich bin mindestens 18", "ja, ich bin 18+", "ja, ich bin 18 oder älter", "ja, ich bin über 18"]);
+        const button = Array.from(document.querySelectorAll("button, [role=button], a"))
+            .find((element) => {
+                const rect = element.getBoundingClientRect();
+                const label = normalized(element.innerText || element.getAttribute("aria-label") || element.textContent || "");
+                return acceptedLabels.has(label) && rect.width > 0 && rect.height > 0;
+            });
+        if (!button) return "";
+        button.click();
+        return normalized(button.innerText || button.getAttribute("aria-label") || button.textContent || "");
+    })()"""
+
     def __init__(self, channel: str) -> None:
         self.channel = channel
         self.process: subprocess.Popen[bytes] | None = None
         self.opened_this_live_wave = False
         self.missing_display_reported = False
+        self.debugging_port: int | None = None
+        self.opened_at = 0.0
+        self.last_video_progress_at = 0.0
+        self.last_video_time: float | None = None
+        self.reload_count = 0
+        self.last_health_issue: str | None = None
+        self.last_debug_warning_at = 0.0
         profile_root = Path.home() / ".local" / "share" / "twitch-live-browser"
         self.profile_dir = profile_root / "browser-profile"
         if channel != "timur18o4":
             self.profile_dir = profile_root / f"browser-profile-{channel}"
 
-    def _commands(self) -> list[list[str]]:
+    @staticmethod
+    def _free_local_port() -> int:
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+            sock.bind(("127.0.0.1", 0))
+            return int(sock.getsockname()[1])
+
+    def _commands(self) -> list[tuple[list[str], str, int | None]]:
         url = f"https://www.twitch.tv/{self.channel}"
         self.profile_dir.mkdir(parents=True, exist_ok=True)
-        commands: list[list[str]] = []
+        commands: list[tuple[list[str], str, int | None]] = []
 
         chromium = shutil.which("chromium") or shutil.which("chromium-browser")
         if chromium:
+            self.debugging_port = self._free_local_port()
             commands.append(
-                [
-                    chromium,
-                    "--no-first-run",
-                    "--no-default-browser-check",
-                    f"--user-data-dir={self.profile_dir}",
-                    "--new-window",
-                    url,
-                ]
+                (
+                    [
+                        chromium,
+                        "--no-first-run",
+                        "--no-default-browser-check",
+                        "--remote-debugging-address=127.0.0.1",
+                        "--remote-allow-origins=http://localhost",
+                        f"--remote-debugging-port={self.debugging_port}",
+                        f"--user-data-dir={self.profile_dir}",
+                        "--new-window",
+                        url,
+                    ],
+                    "Chromium",
+                    self.debugging_port,
+                )
             )
 
         firefox = shutil.which("firefox") or shutil.which("firefox-esr")
@@ -300,20 +530,29 @@ class BrowserWindow:
             firefox_profile = self.profile_dir / "firefox"
             firefox_profile.mkdir(parents=True, exist_ok=True)
             commands.append(
-                [
-                    firefox,
-                    "--no-remote",
-                    "--new-instance",
-                    "--profile",
-                    str(firefox_profile),
-                    url,
-                ]
+                (
+                    [
+                        firefox,
+                        "--no-remote",
+                        "--new-instance",
+                        "--profile",
+                        str(firefox_profile),
+                        url,
+                    ],
+                    "Firefox",
+                    None,
+                )
             )
         return commands
 
     def open(self) -> bool:
-        if self.opened_this_live_wave:
+        if self.process is not None and self.process.poll() is None:
+            self.opened_this_live_wave = True
             return True
+        if self.opened_this_live_wave:
+            LOG.warning("Browserfenster für %s wurde unerwartet geschlossen; es wird erneut geöffnet.", self.channel)
+        self.process = None
+        self.opened_this_live_wave = False
         if not (os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")):
             if not self.missing_display_reported:
                 LOG.warning("Noch keine grafische Sitzung verfügbar; der Browserstart wird erneut versucht.")
@@ -326,7 +565,7 @@ class BrowserWindow:
             LOG.error("Kein Chromium- oder Firefox-Programm gefunden.")
             return False
 
-        for command in commands:
+        for command, browser_name, port in commands:
             try:
                 process = subprocess.Popen(command, start_new_session=True)
             except OSError as exc:
@@ -337,18 +576,210 @@ class BrowserWindow:
             if process.poll() is None:
                 self.process = process
                 self.opened_this_live_wave = True
-                LOG.info("Twitch-Kanal %s in einem eigenen Browserfenster geöffnet.", self.channel)
+                self.debugging_port = port
+                self.opened_at = time.monotonic()
+                self.last_video_progress_at = self.opened_at
+                self.last_video_time = None
+                self.last_debug_warning_at = 0.0
+                LOG.info("Twitch-Kanal %s in einem eigenen %s-Fenster geöffnet.", self.channel, browser_name)
+                if port is None:
+                    LOG.warning("Für Firefox ist keine automatische Playerprüfung verfügbar.")
                 return True
             LOG.warning("Ein Browserprogramm wurde beim Start beendet; das nächste wird versucht.")
 
+        self.debugging_port = None
         LOG.error("Browserfenster konnte nicht geöffnet bleiben; ein neuer Versuch folgt.")
         return False
+
+    def _report_issue(self, key: str, message: str) -> None:
+        if self.last_health_issue != key:
+            LOG.warning(message, self.channel)
+            self.last_health_issue = key
+
+    def _target_websocket_url(self) -> str:
+        if self.debugging_port is None:
+            raise RuntimeError("Chromium-Playerprüfung ist nicht verfügbar.")
+        request = Request(f"http://127.0.0.1:{self.debugging_port}/json/list")
+        with urlopen(request, timeout=2) as response:
+            targets = json.load(response)
+        pages = [target for target in targets if target.get("type") == "page"]
+        if not pages:
+            raise RuntimeError("Chromium hat noch keine Twitch-Seite geöffnet.")
+        expected_url = f"https://www.twitch.tv/{self.channel}".lower()
+        target = next(
+            (item for item in pages if str(item.get("url", "")).lower().rstrip("/") == expected_url),
+            pages[0],
+        )
+        websocket_url = target.get("webSocketDebuggerUrl")
+        if not isinstance(websocket_url, str):
+            raise RuntimeError("Chromium hat keine Player-Prüfungsschnittstelle bereitgestellt.")
+        return websocket_url
+
+    def _reload_page(self, devtools: DevToolsConnection, reason: str, now: float) -> None:
+        if self.reload_count >= MAX_PLAYER_RELOADS:
+            self._report_issue(
+                "reload-limit",
+                "Der Twitch-Player von %s hängt trotz erneuter Seitenaufrufe weiter. Bitte den Browser prüfen.",
+            )
+            return
+        devtools.call("Page.reload", {"ignoreCache": False})
+        self.reload_count += 1
+        self.opened_at = now
+        self.last_video_progress_at = now
+        self.last_video_time = None
+        self.last_health_issue = "reloading"
+        LOG.warning(
+            "Der Twitch-Player von %s reagiert nicht (%s); Seite wird neu geladen (%s/%s).",
+            self.channel,
+            reason,
+            self.reload_count,
+            MAX_PLAYER_RELOADS,
+        )
+
+    def _restart_window(self, reason: str, now: float) -> None:
+        if self.reload_count >= MAX_PLAYER_RELOADS:
+            self._report_issue(
+                "reload-limit",
+                "Der Twitch-Player von %s hängt trotz erneuter Seitenaufrufe weiter. Bitte den Browser prüfen.",
+            )
+            return
+
+        process = self.process
+        self.process = None
+        self.opened_this_live_wave = False
+        self.debugging_port = None
+        if process is not None:
+            try:
+                os.killpg(process.pid, signal.SIGTERM)
+                process.wait(timeout=5)
+            except ProcessLookupError:
+                pass
+            except subprocess.TimeoutExpired:
+                try:
+                    os.killpg(process.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                try:
+                    process.wait(timeout=2)
+                except subprocess.TimeoutExpired:
+                    pass
+            except OSError as exc:
+                LOG.warning("Browserfenster von %s konnte nicht neu gestartet werden: %s", self.channel, exc)
+                self.process = process
+                self.opened_this_live_wave = True
+                return
+
+        self.reload_count += 1
+        self.opened_at = now
+        self.last_video_progress_at = now
+        self.last_video_time = None
+        self.last_health_issue = "restarting"
+        LOG.warning(
+            "Chromium für %s reagiert nicht (%s); Browser wird neu gestartet (%s/%s).",
+            self.channel,
+            reason,
+            self.reload_count,
+            MAX_PLAYER_RELOADS,
+        )
+
+    def check_health(self) -> None:
+        process = self.process
+        if process is None or process.poll() is not None:
+            return
+        if self.debugging_port is None:
+            return
+
+        now = time.monotonic()
+        try:
+            websocket_url = self._target_websocket_url()
+            with DevToolsConnection(websocket_url) as devtools:
+                state = devtools.evaluate(self._PAGE_STATE_SCRIPT)
+                if not isinstance(state, dict):
+                    raise RuntimeError("Chromium lieferte keinen lesbaren Playerstatus.")
+
+                if state.get("manualVerification"):
+                    self._report_issue(
+                        "age-verification",
+                        "Twitch verlangt für %s eine manuelle Altersverifizierung im Browser.",
+                    )
+                    return
+
+                if state.get("warning"):
+                    clicked = devtools.evaluate(self._CLICK_WARNING_SCRIPT)
+                    if isinstance(clicked, str) and clicked:
+                        self.last_health_issue = None
+                        self.opened_at = now
+                        self.last_video_progress_at = now
+                        self.last_video_time = None
+                        LOG.info("Twitch-Inhalts- oder 18+-Hinweis für %s bestätigt.", self.channel)
+                    else:
+                        self._report_issue(
+                            "warning-unconfirmed",
+                            "Twitch zeigt für %s einen Inhaltshinweis; die Bestätigung wurde nicht sicher erkannt.",
+                        )
+                    return
+
+                videos = state.get("videos", [])
+                if state.get("readyState") != "complete" or not videos:
+                    if now - self.opened_at >= PAGE_LOAD_TIMEOUT_SECONDS:
+                        self._reload_page(devtools, "Twitch-Seite oder Videoplayer wurde nicht geladen", now)
+                    return
+
+                video = max(
+                    (item for item in videos if isinstance(item, dict)),
+                    key=lambda item: float(item.get("currentTime", 0)),
+                    default=None,
+                )
+                if video is None:
+                    return
+
+                if video.get("paused"):
+                    self._report_issue(
+                        "player-paused",
+                        "Der Twitch-Player von %s ist pausiert; automatische Wiedergabe wird nicht erzwungen.",
+                    )
+                    return
+
+                current_time = float(video.get("currentTime", 0))
+                if self.last_video_time is None:
+                    self.last_video_time = current_time
+                elif current_time > self.last_video_time + 0.25:
+                    self.last_video_time = current_time
+                    self.last_video_progress_at = now
+                    if self.last_health_issue is not None:
+                        LOG.info("Die Twitch-Wiedergabe von %s läuft wieder.", self.channel)
+                        self.last_health_issue = None
+                    self.reload_count = 0
+                elif current_time < self.last_video_time - 1:
+                    self.last_video_time = current_time
+                    self.last_video_progress_at = now
+
+                if video.get("error") or int(video.get("readyState", 0)) < 2:
+                    if now - self.last_video_progress_at >= PLAYER_STALL_SECONDS:
+                        self._reload_page(devtools, "Videowiedergabe blieb stehen", now)
+                    return
+
+                if now - self.last_video_progress_at >= PLAYER_STALL_SECONDS:
+                    self._reload_page(devtools, "Videowiedergabe blieb stehen", now)
+        except Exception as exc:
+            if now - self.opened_at >= PAGE_LOAD_TIMEOUT_SECONDS:
+                self._restart_window("die Playerprüfung oder Twitch-Seite antwortet nicht", now)
+                return
+            if now - self.last_debug_warning_at >= 60:
+                LOG.warning("Playerstatus von %s konnte nicht geprüft werden: %s", self.channel, exc)
+                self.last_debug_warning_at = now
 
     def close(self) -> None:
         process = self.process
         self.process = None
         self.opened_this_live_wave = False
         self.missing_display_reported = False
+        self.debugging_port = None
+        self.opened_at = 0.0
+        self.last_video_progress_at = 0.0
+        self.last_video_time = None
+        self.reload_count = 0
+        self.last_health_issue = None
 
         if process is None:
             return
@@ -437,6 +868,7 @@ def main() -> int:
                     if last_known_live[channel] is not True:
                         LOG.info("Kanal %s ist live.", channel)
                     browser.open()
+                    browser.check_health()
                 else:
                     if last_known_live[channel] is True:
                         LOG.info("Kanal %s ist offline.", channel)

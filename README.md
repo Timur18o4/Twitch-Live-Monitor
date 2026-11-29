@@ -2,13 +2,17 @@
 
 Der Dienst prüft, ob einer der eingetragenen Twitch-Kanäle live ist. Für jeden Live-Kanal öffnet er ein eigenes Fenster mit der Twitch-Kanalseite. Sobald Twitch den Kanal als offline meldet, schließt der Dienst das von ihm gestartete Fenster. Standardmäßig fragt er den Status alle 15 Sekunden ab.
 
+In Chromium prüft der Dienst zusätzlich, ob die Twitch-Seite und der Videoplayer geladen wurden und ob die Wiedergabezeit weiterläuft. Einen eindeutigen Twitch-Inhaltshinweis oder eine klare 18+-Bestätigung mit einer unterstützten Schaltfläche (zum Beispiel „Start Watching“ oder „I am 18 or older“) bestätigt er automatisch. Lädt die Seite länger als 60 Sekunden nicht oder bleibt das Video mindestens 45 Sekunden stehen, lädt der Dienst die Seite höchstens zweimal neu und protokolliert danach den Fehler. Ein pausierter Player wird nicht automatisch gestartet.
+
+Eine persönliche Altersverifizierung, etwa mit Geburtsdatum oder einem externen Prüfdienst, wird nicht automatisch ausgefüllt oder umgangen. Diese muss bei Bedarf manuell im Browser abgeschlossen werden. Die Playerprüfung und automatische Bestätigung des Inhaltshinweises benötigen Chromium; mit Firefox kann der Dienst weiterhin die Twitch-Seite öffnen, aber nicht den Player überwachen.
+
 Der Monitor verwendet die Twitch-Helix-Schnittstelle `Get Streams` mit einem App-Token oder einem User-Token. Er braucht keine Berechtigung, den Kanal zu verwalten. Geöffnet wird die normale Twitch-Kanalseite in einem eigenen Browserprofil. Dort kannst du dich bei Twitch anmelden; die Wiedergabe steuert Twitch selbst.
 
 ## Voraussetzungen
 
 - Raspberry Pi OS mit grafischer Oberfläche und Internetverbindung
 - Python 3
-- Chromium oder Firefox
+- Chromium (für die Playerprüfung) oder Firefox (nur zum Öffnen der Kanalseite)
 - Eine Twitch-Entwickleranwendung mit Client ID und entweder Client Secret oder einem Paar aus User-Access-Token und Refresh-Token
 
 ## Twitch-Anwendung vorbereiten
