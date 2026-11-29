@@ -543,6 +543,7 @@ class BrowserWindow:
                         "--no-first-run",
                         "--no-default-browser-check",
                         "--disable-session-crashed-bubble",
+                        "--autoplay-policy=no-user-gesture-required",
                         "--remote-debugging-address=127.0.0.1",
                         f"--remote-debugging-port={self.debugging_port}",
                         f"--user-data-dir={self.profile_dir}",
