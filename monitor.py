@@ -30,6 +30,7 @@ REQUEST_TIMEOUT_SECONDS = 15
 PLAYER_STALL_SECONDS = 45
 PAGE_LOAD_TIMEOUT_SECONDS = 60
 MAX_PLAYER_RELOADS = 2
+MAX_BROWSER_RESTARTS = 1
 
 
 class DevToolsConnection:
@@ -513,6 +514,7 @@ class BrowserWindow:
         self.last_video_time: float | None = None
         self.video_not_ready_since: float | None = None
         self.reload_count = 0
+        self.browser_restart_count = 0
         self.last_health_issue: str | None = None
         self.last_debug_warning_at = 0.0
         profile_root = Path.home() / ".local" / "share" / "twitch-live-browser"
@@ -681,10 +683,7 @@ class BrowserWindow:
 
     def _reload_page(self, devtools: DevToolsConnection, reason: str, now: float) -> None:
         if self.reload_count >= MAX_PLAYER_RELOADS:
-            self._report_issue(
-                "reload-limit",
-                "Der Twitch-Player von %s hängt trotz erneuter Seitenaufrufe weiter. Bitte den Browser prüfen.",
-            )
+            self._restart_window(reason, now)
             return
         devtools.call("Page.reload", {"ignoreCache": False})
         self._record_recovery(reason, now, "Twitch-Seite")
@@ -774,10 +773,10 @@ class BrowserWindow:
         return process.poll() is not None
 
     def _restart_window(self, reason: str, now: float) -> None:
-        if self.reload_count >= MAX_PLAYER_RELOADS:
+        if self.browser_restart_count >= MAX_BROWSER_RESTARTS:
             self._report_issue(
-                "reload-limit",
-                "Der Twitch-Player von %s hängt trotz erneuter Seitenaufrufe weiter. Bitte den Browser prüfen.",
+                "restart-limit",
+                "Chromium für %s wurde bereits neu gestartet, aber der Twitch-Player hängt weiter. Bitte den Browser prüfen.",
             )
             return
         process = self.process
@@ -788,7 +787,8 @@ class BrowserWindow:
         self.opened_this_live_wave = False
         self.debugging_port = None
 
-        self.reload_count += 1
+        self.browser_restart_count += 1
+        self.reload_count = 0
         self.opened_at = now
         self.last_video_progress_at = now
         self.last_video_time = None
@@ -798,8 +798,8 @@ class BrowserWindow:
             "Chromium für %s reagiert nicht (%s); Browser wird neu gestartet (%s/%s).",
             self.channel,
             reason,
-            self.reload_count,
-            MAX_PLAYER_RELOADS,
+            self.browser_restart_count,
+            MAX_BROWSER_RESTARTS,
         )
 
     def check_health(self) -> None:
@@ -851,10 +851,7 @@ class BrowserWindow:
                     isinstance(item, dict) and int(item.get("error", 0)) > 0 for item in videos
                 ):
                     if self.reload_count >= MAX_PLAYER_RELOADS:
-                        self._report_issue(
-                            "reload-limit",
-                            "Der Twitch-Player von %s zeigt trotz erneuter Versuche weiter einen Decoderfehler.",
-                        )
+                        self._restart_window("Decoderfehler trotz Seiten-Neuladungen", now)
                         return
                     clicked = devtools.evaluate(self._CLICK_PLAYER_RELOAD_SCRIPT) if state.get("decodeError") else ""
                     if isinstance(clicked, str) and clicked:
@@ -897,6 +894,7 @@ class BrowserWindow:
                         LOG.info("Die Twitch-Wiedergabe von %s läuft wieder.", self.channel)
                         self.last_health_issue = None
                     self.reload_count = 0
+                    self.browser_restart_count = 0
                 elif current_time < self.last_video_time - 1:
                     self.last_video_time = current_time
                     self.last_video_progress_at = now
@@ -929,6 +927,7 @@ class BrowserWindow:
         self.last_video_time = None
         self.video_not_ready_since = None
         self.reload_count = 0
+        self.browser_restart_count = 0
         self.last_health_issue = None
 
         self.debugging_port = None
