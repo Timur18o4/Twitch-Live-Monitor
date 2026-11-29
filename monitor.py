@@ -539,6 +539,7 @@ class BrowserWindow:
                         chromium,
                         "--no-first-run",
                         "--no-default-browser-check",
+                        "--disable-session-crashed-bubble",
                         "--remote-debugging-address=127.0.0.1",
                         f"--remote-debugging-port={self.debugging_port}",
                         f"--user-data-dir={self.profile_dir}",
@@ -609,12 +610,25 @@ class BrowserWindow:
                 LOG.info("Twitch-Kanal %s in einem eigenen %s-Fenster geöffnet.", self.channel, browser_name)
                 if port is None:
                     LOG.warning("Für Firefox ist keine automatische Playerprüfung verfügbar.")
+                else:
+                    self._wait_for_debugger(process)
                 return True
             LOG.warning("Ein Browserprogramm wurde beim Start beendet; das nächste wird versucht.")
 
         self.debugging_port = None
         LOG.error("Browserfenster konnte nicht geöffnet bleiben; ein neuer Versuch folgt.")
         return False
+
+    def _wait_for_debugger(self, process: subprocess.Popen[bytes]) -> None:
+        deadline = time.monotonic() + 12
+        while time.monotonic() < deadline and process.poll() is None:
+            try:
+                self._browser_websocket_url()
+                return
+            except (OSError, RuntimeError, http.client.HTTPException):
+                time.sleep(0.5)
+        if process.poll() is None:
+            LOG.warning("Chromium für %s ist geöffnet, aber die Playerprüfungsschnittstelle antwortet noch nicht.", self.channel)
 
     def _report_issue(self, key: str, message: str) -> None:
         if self.last_health_issue != key:
@@ -701,6 +715,16 @@ class BrowserWindow:
         except subprocess.TimeoutExpired:
             pass
 
+        # Chromium kann Renderer- oder Hilfsprozesse zurücklassen, besonders
+        # wenn ein Prozess auf nicht unterbrechbare Ein-/Ausgabe wartet. Wenn
+        # der Browser-Hauptprozess beendet ist, kann ein neues Fenster starten.
+        if process.poll() is not None:
+            try:
+                os.killpg(process.pid, signal.SIGKILL)
+            except (ProcessLookupError, OSError):
+                pass
+            return True
+
         try:
             os.killpg(process.pid, 0)
         except ProcessLookupError:
@@ -736,13 +760,15 @@ class BrowserWindow:
             process.wait(timeout=2)
         except subprocess.TimeoutExpired:
             pass
+        if process.poll() is not None:
+            return True
         try:
             os.killpg(process.pid, 0)
         except ProcessLookupError:
             return process.poll() is not None
         except OSError:
             return False
-        return False
+        return process.poll() is not None
 
     def _restart_window(self, reason: str, now: float) -> None:
         if self.reload_count >= MAX_PLAYER_RELOADS:
