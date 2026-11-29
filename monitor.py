@@ -511,6 +511,7 @@ class BrowserWindow:
         self.opened_at = 0.0
         self.last_video_progress_at = 0.0
         self.last_video_time: float | None = None
+        self.video_not_ready_since: float | None = None
         self.reload_count = 0
         self.last_health_issue: str | None = None
         self.last_debug_warning_at = 0.0
@@ -606,6 +607,7 @@ class BrowserWindow:
                 self.opened_at = time.monotonic()
                 self.last_video_progress_at = self.opened_at
                 self.last_video_time = None
+                self.video_not_ready_since = None
                 self.last_debug_warning_at = 0.0
                 LOG.info("Twitch-Kanal %s in einem eigenen %s-Fenster geöffnet.", self.channel, browser_name)
                 if port is None:
@@ -692,6 +694,7 @@ class BrowserWindow:
         self.opened_at = now
         self.last_video_progress_at = now
         self.last_video_time = None
+        self.video_not_ready_since = None
         self.last_health_issue = "reloading"
         LOG.warning(
             "Der Twitch-Player von %s reagiert nicht (%s); %s wird neu geladen (%s/%s).",
@@ -789,6 +792,7 @@ class BrowserWindow:
         self.opened_at = now
         self.last_video_progress_at = now
         self.last_video_time = None
+        self.video_not_ready_since = None
         self.last_health_issue = "restarting"
         LOG.warning(
             "Chromium für %s reagiert nicht (%s); Browser wird neu gestartet (%s/%s).",
@@ -814,6 +818,7 @@ class BrowserWindow:
                     raise RuntimeError("Chromium lieferte keinen lesbaren Playerstatus.")
 
                 if state.get("manualVerification"):
+                    self.video_not_ready_since = None
                     self._report_issue(
                         "age-verification",
                         "Twitch verlangt für %s eine manuelle Altersverifizierung im Browser.",
@@ -828,6 +833,7 @@ class BrowserWindow:
                             self.opened_at = now
                             self.last_video_progress_at = now
                             self.last_video_time = None
+                            self.video_not_ready_since = None
                             LOG.info("Twitch-Inhalts- oder 18+-Hinweis für %s bestätigt.", self.channel)
                             return
                         self._report_issue(
@@ -858,6 +864,7 @@ class BrowserWindow:
                     return
 
                 if state.get("readyState") != "complete" or not videos:
+                    self.video_not_ready_since = None
                     if now - self.opened_at >= PAGE_LOAD_TIMEOUT_SECONDS:
                         self._reload_page(devtools, "Twitch-Seite oder Videoplayer wurde nicht geladen", now)
                     return
@@ -868,7 +875,17 @@ class BrowserWindow:
                     default=None,
                 )
                 if video is None:
+                    self.video_not_ready_since = None
                     return
+
+                video_ready_state = int(video.get("readyState", 0))
+                if video_ready_state < 2:
+                    if self.video_not_ready_since is None:
+                        self.video_not_ready_since = now
+                    elif now - self.video_not_ready_since >= PLAYER_STALL_SECONDS:
+                        self._reload_page(devtools, "Videoplayer erhält keine Videodaten", now)
+                    return
+                self.video_not_ready_since = None
 
                 current_time = float(video.get("currentTime", 0))
                 if self.last_video_time is None:
@@ -883,11 +900,6 @@ class BrowserWindow:
                 elif current_time < self.last_video_time - 1:
                     self.last_video_time = current_time
                     self.last_video_progress_at = now
-
-                if int(video.get("readyState", 0)) < 2:
-                    if now - self.last_video_progress_at >= PLAYER_STALL_SECONDS:
-                        self._reload_page(devtools, "Videoplayer erhält keine Videodaten", now)
-                    return
 
                 if video.get("paused"):
                     self._report_issue(
@@ -915,6 +927,7 @@ class BrowserWindow:
         self.opened_at = 0.0
         self.last_video_progress_at = 0.0
         self.last_video_time = None
+        self.video_not_ready_since = None
         self.reload_count = 0
         self.last_health_issue = None
 
