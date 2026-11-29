@@ -195,12 +195,14 @@ def is_placeholder(value: str) -> bool:
 def get_channels() -> list[str]:
     configured = os.environ.get("TWITCH_CHANNELS", "").strip()
     if not configured:
-        configured = os.environ.get("TWITCH_CHANNEL", "timur18o4")
+        configured = os.environ.get("TWITCH_CHANNEL", "")
     channels = list(dict.fromkeys(item.strip().lower() for item in configured.split(",") if item.strip()))
     if not channels:
         raise RuntimeError("Trage mindestens einen Twitch-Login in TWITCH_CHANNELS oder TWITCH_CHANNEL ein.")
     if any(not re.fullmatch(r"[a-z0-9_]{1,25}", channel) for channel in channels):
         raise RuntimeError("TWITCH_CHANNELS darf nur durch Kommas getrennte Twitch-Logins enthalten.")
+    if len(channels) > 20:
+        raise RuntimeError("Es können höchstens 20 Twitch-Kanäle überwacht werden. Jeder Live-Kanal öffnet ein eigenes Browserfenster.")
     return channels
 
 
@@ -503,7 +505,7 @@ class BrowserWindow:
         return normalize(button.innerText || button.getAttribute("aria-label") || button.textContent || "");
     })()"""
 
-    def __init__(self, channel: str) -> None:
+    def __init__(self, channel: str, primary_profile: bool = False) -> None:
         self.channel = channel
         self.process: subprocess.Popen[bytes] | None = None
         self.opened_this_live_wave = False
@@ -519,7 +521,7 @@ class BrowserWindow:
         self.last_debug_warning_at = 0.0
         profile_root = Path.home() / ".local" / "share" / "twitch-live-browser"
         self.profile_dir = profile_root / "browser-profile"
-        if channel != "timur18o4":
+        if not primary_profile:
             self.profile_dir = profile_root / f"browser-profile-{channel}"
 
     @staticmethod
@@ -969,7 +971,10 @@ def main() -> int:
         user_access_token or None,
         user_refresh_token or None,
     )
-    browsers = {channel: BrowserWindow(channel) for channel in channels}
+    browsers = {
+        channel: BrowserWindow(channel, primary_profile=index == 0)
+        for index, channel in enumerate(channels)
+    }
     stopping = threading.Event()
 
     def request_stop(_signum: int, _frame: object) -> None:

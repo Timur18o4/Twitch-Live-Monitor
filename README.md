@@ -1,70 +1,121 @@
-# Twitch-Live-Monitor für Raspberry Pi
+# Twitch-Live-Monitor
 
-Der Dienst prüft, ob einer der eingetragenen Twitch-Kanäle live ist. Für jeden Live-Kanal öffnet er ein eigenes Fenster mit der Twitch-Kanalseite. Sobald Twitch den Kanal als offline meldet, schließt der Dienst das von ihm gestartete Fenster. Standardmäßig fragt er den Status alle 15 Sekunden ab.
+Ein kleiner Linux-Dienst, der mehrere Twitch-Kanäle überwacht. Sobald ein ausgewählter Kanal live geht, öffnet der Dienst dafür ein eigenes Browserfenster. Wenn der Kanal offline geht, schließt er das von ihm gestartete Fenster wieder.
 
-In Chromium prüft der Dienst zusätzlich, ob die Twitch-Seite und der Videoplayer geladen wurden und ob die Wiedergabezeit weiterläuft. Chromium darf Twitch ohne weiteren Klick starten; die Lautstärkeeinstellung der Seite bleibt erhalten. Ein dauerhaft fehlender Videopuffer gilt auch dann als Störung, wenn die Wiedergabezeit gelegentlich einen kleinen Sprung macht. Einen eindeutigen Twitch-Inhaltshinweis oder eine klare 18+-Bestätigung mit einer unterstützten Schaltfläche (zum Beispiel „Start Watching“ oder „I am 18 or older“) bestätigt er automatisch. Die normale Kennzeichnung „Intended for certain audiences“ allein gilt nicht als Bestätigungsabfrage. Bei einem Twitch-Decoderfehler wie Fehler 3000 verwendet der Dienst zuerst die Schaltfläche zum Neuladen des Players. Lädt die Seite länger als 60 Sekunden nicht oder bleibt das Video mindestens 45 Sekunden stehen, lädt der Dienst die Seite höchstens zweimal neu und startet danach Chromium einmal neu. Wenn das Video dann weiterhin hängt, protokolliert er den Fehler. Ein bereits pausierter Player wird nicht mit einem zusätzlichen Wiedergabebefehl übersteuert.
+Die Einrichtung läuft über eine deutschsprachige Webseite, die nur auf dem Gerät selbst erreichbar ist. Dort wählst du die Twitch-Kanäle aus und hinterlegst die Zugangsdaten deiner Twitch-Anwendung. Zugangsdaten werden nicht an eine Website gesendet.
 
-Eine persönliche Altersverifizierung, etwa mit Geburtsdatum oder einem externen Prüfdienst, wird nicht automatisch ausgefüllt oder umgangen. Diese muss bei Bedarf manuell im Browser abgeschlossen werden. Die Playerprüfung und automatische Bestätigung des Inhaltshinweises benötigen Chromium; mit Firefox kann der Dienst weiterhin die Twitch-Seite öffnen, aber nicht den Player überwachen.
+## Funktionen
 
-Der Monitor verwendet die Twitch-Helix-Schnittstelle `Get Streams` mit einem App-Token oder einem User-Token. Er braucht keine Berechtigung, den Kanal zu verwalten. Geöffnet wird die normale Twitch-Kanalseite in einem eigenen Browserprofil. Dort kannst du dich bei Twitch anmelden; die Wiedergabe steuert Twitch selbst.
+- Mehrere Twitch-Kanäle beobachten; pro live gehendem Kanal wird ein eigenes Browserfenster geöffnet.
+- Kanäle vor dem Speichern über die Twitch-API auf gültige Logins prüfen.
+- Twitch-App-Zugriffstoken automatisch erstellen und bei Bedarf erneuern. Für den Statusabruf sind keine Twitch-Benutzerrechte nötig.
+- Chromium-Seite und Videoplayer überwachen. Bei erkannten Lade-, Decoder- oder Wiedergabefehlern versucht der Dienst begrenzt, die Seite oder den Browser neu zu starten.
+- Eine eindeutige Twitch-Alters- oder Inhaltsabfrage wie „Ich bin 18 oder älter“ kann bestätigt werden. Eine persönliche Altersverifizierung, Anmeldung oder Ausweisprüfung wird nicht ausgefüllt oder umgangen.
+- Dienststart bei der grafischen Anmeldung und lokaler systemd-Benutzerdienst.
+- Keine Python-Pakete von Drittanbietern erforderlich.
 
-## Voraussetzungen
+Jeder gleichzeitig live befindliche Kanal verbraucht zusätzliche Browser-, Speicher- und Grafikressourcen. Auf einem Raspberry Pi solltest du nur die Kanäle eintragen, die du tatsächlich gleichzeitig ansehen möchtest. Maximal 20 Kanäle können konfiguriert werden.
 
-- Raspberry Pi OS mit grafischer Oberfläche und Internetverbindung
-- Python 3
-- Chromium (für die Playerprüfung) oder Firefox (nur zum Öffnen der Kanalseite)
-- Eine Twitch-Entwickleranwendung mit Client ID und entweder Client Secret oder einem Paar aus User-Access-Token und Refresh-Token
+## Unterstützte Geräte
 
-## Twitch-Anwendung vorbereiten
+- Raspberry Pi OS **mit Desktop und grafischer Sitzung** (empfohlen)
+- Debian oder Ubuntu **mit Desktop und systemd**
+- Andere Linux-Desktops mit systemd: experimentell
 
-Erstelle eine Anwendung in der [Twitch Developer Console](https://dev.twitch.tv/console/apps) und notiere ihre Client ID. Für den Zugriff auf die Entwicklerkonsole verlangt Twitch eine aktivierte Zwei-Faktor-Authentifizierung. Wenn beim Erstellen eine Weiterleitungs-URL verlangt wird, trage `http://localhost:3000` ein. Der Monitor verwendet keine interaktive Twitch-Anmeldung.
+Benötigt werden Python 3.10 oder neuer, systemd, eine grafische Benutzersitzung und ein Browser. Chromium wird empfohlen, weil nur damit die automatische Playerprüfung funktioniert. Firefox kann die Kanalseite öffnen, bietet diesem Dienst aber keine Playerprüfung. Falls kein Browser gefunden wird, kann der Installer Chromium auf Debian-/Ubuntu-Systemen über `apt` installieren lassen.
 
-## Installation
+Windows, macOS und reine Serverinstallationen ohne grafische Sitzung werden nicht unterstützt. Installiert wird immer auf dem Gerät, auf dem du den Installer ausführst; eine Ferninstallation auf einem anderen Rechner ist nicht Teil dieses Pakets.
 
-Entpacke den Ordner auf dem Pi, öffne darin ein Terminal und führe Folgendes aus:
+## Twitch-Anwendung anlegen
 
-    chmod +x install.sh
-    ./install.sh
+1. Öffne die [Twitch Developer Console](https://dev.twitch.tv/console/apps) und erstelle eine Anwendung vom Typ **Confidential**.
+2. Notiere **Client ID** und **Client Secret**.
+3. Trage beide Werte im lokalen Einrichtungsassistenten ein.
 
-Öffne anschließend die Konfigurationsdatei:
+Der Dienst verwendet den OAuth-Client-Credentials-Ablauf, um auf dem Gerät selbst ein App-Zugriffstoken für Twitch-API-Anfragen zu erzeugen. Es wird keine interaktive Anmeldung und kein Benutzer-Token benötigt. Gib dein Client Secret nur auf dem Gerät ein, auf dem der Dienst laufen soll.
 
-    nano ~/.config/twitch-live-browser/config.env
+## Schnellinstallation auf dem Zielgerät
 
-Trage `TWITCH_CLIENT_ID` und eine Anmeldemethode ein. Für den App-Token-Modus brauchst du `TWITCH_CLIENT_SECRET`. Für den User-Token-Modus entfernst du die Platzhalterzeile für das Client Secret und setzt sowohl `TWITCH_ACCESS_TOKEN` als auch `TWITCH_REFRESH_TOKEN`. Schreibe jeden Wert in eine eigene Zeile und verwende keine Anführungszeichen.
+Öffne auf dem Raspberry Pi oder Linux-Desktop ein Terminal in der grafischen Sitzung und führe diesen Befehl mit Python 3 aus:
 
-Starte den Dienst in der aktuellen grafischen Sitzung:
+```sh
+python3 -c 'import urllib.request; code=urllib.request.urlopen("https://raw.githubusercontent.com/Timur18o4/Twitch-Live-Monitor/v1.0.0/install.py", timeout=30).read(); path="/tmp/twitch-live-monitor-install.py"; exec(compile(code, path, "exec"), {"__name__": "__main__", "__file__": path})'
+```
 
-    ~/.local/share/twitch-live-browser/start-from-desktop.sh
+Der Installer lädt die Programmdateien des festgelegten Releases von GitHub, prüft die Linux-, Python- und systemd-Voraussetzungen und bietet bei Bedarf die Chromium-Installation an. Danach öffnet sich der lokale Einrichtungsassistent im Browser. Der Dienst startet nach erfolgreicher Einrichtung sofort und bei künftigen Anmeldungen an der grafischen Oberfläche automatisch.
 
-Das Installationsskript legt außerdem einen Autostart-Eintrag auf dem Desktop an. Der Monitor startet damit bei der nächsten Anmeldung an der grafischen Oberfläche automatisch. Den Dienststatus prüfst du mit:
+Die Installation kann auch aus einem geklonten Repository gestartet werden:
 
-    systemctl --user status twitch-live-browser.service
+```sh
+python3 install.py
+```
 
-Aktuelle Meldungen zeigt dieser Befehl:
+Oder über den Shell-Aufruf:
 
-    journalctl --user -u twitch-live-browser.service -f
+```sh
+./install.sh
+```
 
-## Einstellungen
+## Einrichtungsassistent erneut öffnen
 
-Die Datei `~/.config/twitch-live-browser/config.env` unterstützt folgende Werte:
+Um Kanäle oder Zugangsdaten später zu ändern, starte den lokalen Assistenten in einer grafischen Sitzung:
 
-- `TWITCH_CHANNELS`: durch Kommas getrennte Twitch-Logins. Die Beispielkonfiguration überwacht `timur18o4` und `frau_potti`.
-- `TWITCH_CHANNEL`: ältere Einstellung für einen einzelnen Kanal; wird verwendet, wenn `TWITCH_CHANNELS` fehlt.
-- `CHECK_INTERVAL_SECONDS`: Abstand zwischen Statusabfragen in Sekunden; Standardwert 15, Mindestwert 10.
-- `TWITCH_CLIENT_ID`: erforderliche Client ID der Twitch-Anwendung.
-- `TWITCH_CLIENT_SECRET`: Client Secret für den App-Token-Modus; im User-Token-Modus optional.
-- `TWITCH_ACCESS_TOKEN` und `TWITCH_REFRESH_TOKEN`: optionales Token-Paar für den User-Token-Modus.
+```sh
+python3 ~/.local/share/twitch-live-browser/setup_wizard.py
+```
 
-Eine Statusänderung wird spätestens nach einem Prüfintervall zuzüglich der Antwortzeit der Twitch-Schnittstelle erkannt. Bei vorübergehenden Problemen mit Twitch oder der Netzwerkverbindung behält der Monitor den aktuellen Browserstatus bei und versucht es erneut.
+Der Einrichtungsserver bindet nur an `127.0.0.1` und beendet sich nach dem Speichern. Die Konfiguration liegt unter `~/.config/twitch-live-browser/config.env`; der Ordner ist nur für deinen Benutzer zugänglich. Das Secret wird im Browser nicht wieder angezeigt. Wenn du das Secret-Feld leer lässt, bleibt ein bereits gespeichertes Secret erhalten.
 
-Im User-Token-Modus prüft der Dienst das Access-Token beim Start und danach stündlich. Bei Bedarf erneuert er es. Twitch kann Refresh-Tokens austauschen; jedes neue Token-Paar wird mit Dateirechten gespeichert, die nur dem Pi-Benutzer Zugriff erlauben, unter `~/.local/share/twitch-live-browser/token_state.json`. Eine öffentliche Twitch-Anwendung kann Refresh-Tokens ohne Client Secret erneuern; bei einer vertraulichen Anwendung kann ein Client Secret erforderlich sein.
+## Dienst verwalten
 
-Der bestehende Kanal `timur18o4` verwendet weiterhin sein Browserprofil unter `~/.local/share/twitch-live-browser/browser-profile`. Für weitere Kanäle erstellt der Monitor getrennte Profile mit Namen wie `~/.local/share/twitch-live-browser/browser-profile-frau_potti`. Dadurch kommen sich die Browserfenster nicht in die Quere.
+Status anzeigen:
 
-## Dienst anhalten oder entfernen
+```sh
+systemctl --user status twitch-live-browser.service
+```
 
-Bis zur nächsten Anmeldung kannst du den Dienst so anhalten:
+Protokoll verfolgen:
 
-    systemctl --user stop twitch-live-browser.service
+```sh
+journalctl --user -u twitch-live-browser.service -f
+```
 
-Um den Autostart-Eintrag und die installierten Programmdateien zu entfernen, führe `./uninstall.sh` im entpackten Ordner aus. Konfiguration und Browserprofile bleiben dabei erhalten.
+Dienst anhalten:
+
+```sh
+systemctl --user stop twitch-live-browser.service
+```
+
+Dienst starten:
+
+```sh
+systemctl --user start twitch-live-browser.service
+```
+
+## Manuelle Konfiguration
+
+Die Beispieldatei `config.env.example` enthält keine persönlichen Kanäle oder Zugangsdaten. Die wichtigsten Werte sind:
+
+- `TWITCH_CLIENT_ID`: Client ID der Twitch-Anwendung
+- `TWITCH_CLIENT_SECRET`: Client Secret der vertraulichen Twitch-Anwendung
+- `TWITCH_CHANNELS`: durch Kommas getrennte Twitch-Logins
+- `CHECK_INTERVAL_SECONDS`: Prüfintervall in Sekunden; Standard ist 15, Mindestwert 10
+
+Der Einrichtungsassistent ist der empfohlene Weg, weil er die Twitch-Verbindung und alle Kanalnamen vor dem Speichern prüft.
+
+## Deinstallation
+
+Im geklonten Repository:
+
+```sh
+./uninstall.sh
+```
+
+Der Dienst und die Programmdateien werden entfernt. Konfiguration, Zugangsdaten und Browserprofile bleiben erhalten. Sie können anschließend manuell gelöscht werden, falls du sie nicht behalten möchtest.
+
+## Datenschutz und Sicherheit
+
+- Client Secret bleibt lokal in `~/.config/twitch-live-browser/config.env` und wird mit Dateirechten `0600` gespeichert.
+- Der Webassistent hört ausschließlich auf `127.0.0.1`; er ist nicht im lokalen Netzwerk oder im Internet erreichbar.
+- Der Monitor speichert das App-Zugriffstoken nicht dauerhaft.
+- Zugangsdaten, Tokens und persönliche Kanalauswahl gehören nicht in GitHub. Die lokale Datei `config.env` ist in `.gitignore` eingetragen.

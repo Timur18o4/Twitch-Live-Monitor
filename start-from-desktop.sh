@@ -21,6 +21,13 @@ if [ "$HAS_CLIENT_ID" != yes ] || { [ "$HAS_CLIENT_SECRET" != yes ] && [ "$HAS_U
     exit 0
 fi
 
-# Übergibt die grafische Sitzungsumgebung an den systemd-Benutzerdienst.
-systemctl --user import-environment 2>/dev/null || true
+# Übergibt nur die für das Browserfenster benötigten Sitzungswerte.
+set --
+[ -n "${DISPLAY:-}" ] && set -- "$@" DISPLAY
+[ -n "${WAYLAND_DISPLAY:-}" ] && set -- "$@" WAYLAND_DISPLAY
+[ -n "${XAUTHORITY:-}" ] && set -- "$@" XAUTHORITY
+[ -n "${DBUS_SESSION_BUS_ADDRESS:-}" ] && set -- "$@" DBUS_SESSION_BUS_ADDRESS
+if [ "$#" -gt 0 ]; then
+    systemctl --user import-environment "$@" 2>/dev/null || true
+fi
 systemctl --user restart twitch-live-browser.service
