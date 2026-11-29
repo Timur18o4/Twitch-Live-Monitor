@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import http.client
 import json
 import logging
 import os
@@ -54,8 +55,7 @@ class DevToolsConnection:
             "Upgrade: websocket\r\n"
             "Connection: Upgrade\r\n"
             f"Sec-WebSocket-Key: {key}\r\n"
-            "Sec-WebSocket-Version: 13\r\n"
-            "Origin: http://localhost\r\n\r\n"
+            "Sec-WebSocket-Version: 13\r\n\r\n"
         )
         self.socket.sendall(request.encode("ascii"))
         response = bytearray()
@@ -514,7 +514,6 @@ class BrowserWindow:
                         "--no-first-run",
                         "--no-default-browser-check",
                         "--remote-debugging-address=127.0.0.1",
-                        "--remote-allow-origins=http://localhost",
                         f"--remote-debugging-port={self.debugging_port}",
                         f"--user-data-dir={self.profile_dir}",
                         "--new-window",
@@ -599,9 +598,15 @@ class BrowserWindow:
     def _target_websocket_url(self) -> str:
         if self.debugging_port is None:
             raise RuntimeError("Chromium-Playerprüfung ist nicht verfügbar.")
-        request = Request(f"http://127.0.0.1:{self.debugging_port}/json/list")
-        with urlopen(request, timeout=2) as response:
-            targets = json.load(response)
+        connection = http.client.HTTPConnection("127.0.0.1", self.debugging_port, timeout=2)
+        try:
+            connection.request("GET", "/json/list")
+            response = connection.getresponse()
+            if response.status != 200:
+                raise RuntimeError("Chromium hat die Player-Prüfungsschnittstelle nicht bereitgestellt.")
+            targets = json.loads(response.read())
+        finally:
+            connection.close()
         pages = [target for target in targets if target.get("type") == "page"]
         if not pages:
             raise RuntimeError("Chromium hat noch keine Twitch-Seite geöffnet.")
