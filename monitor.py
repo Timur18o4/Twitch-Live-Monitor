@@ -426,8 +426,9 @@ class BrowserWindow:
     _PAGE_STATE_SCRIPT = r"""(() => {
         const body = document.body ? document.body.innerText : "";
         const normalized = (value) => value.replace(/\s+/g, " ").trim().toLowerCase();
-        const warning = /intended for certain audiences|may not be appropriate for all audiences|content classification labels|content warning|mature content|mature audiences|adult content|age.?restricted|18\s*\+|over 18|must be 18|confirm your age|verify your age|ab 18 jahren|altersbeschr.nkt|nicht f.r alle zielgruppen|f.r bestimmte zielgruppen|nur f.r erwachsene/i.test(body);
+        const warning = /intended for certain audiences|may not be appropriate for all audiences|content classification labels|content warning|mature content|mature audiences|adult content|age.?restricted|18\s*\+|18\s+or\s+older|18\s+oder\s+.+lter|mindestens 18|ber 18|over 18|must be 18|confirm your age|verify your age|ab 18 jahren|altersbeschr.nkt|nicht f.r alle zielgruppen|f.r bestimmte zielgruppen|nur f.r erwachsene/i.test(body);
         const manualVerification = /date of birth|k-id|facial scan|identity verification|government id|altersverifizierung|geburtsdatum|gesichtsscan|ausweis/i.test(body);
+        const decodeError = /error while decoding the video|error\s*#?3000|video error.*3000/i.test(body);
         const acceptedLabels = new Set(["start watching", "watch anyway", "zuschauen starten", "jetzt ansehen", "jetzt anschauen", "trotzdem ansehen", "weiter zum stream", "stream ansehen", "i am 18 or older", "i'm 18 or older", "i’m 18 or older", "yes, i am 18 or older", "yes, i'm 18 or older", "i am over 18", "i'm over 18", "i’m over 18", "i am 18+", "i'm 18+", "i’m 18+", "ich bin 18 oder älter", "ich bin über 18", "ich bin mindestens 18", "ja, ich bin 18+", "ja, ich bin 18 oder älter", "ja, ich bin über 18"]);
         const startButton = Array.from(document.querySelectorAll("button, [role=button], a"))
             .map((element) => ({
@@ -436,6 +437,14 @@ class BrowserWindow:
                 rect: element.getBoundingClientRect()
             }))
             .find((entry) => acceptedLabels.has(entry.label) && entry.rect.width > 0 && entry.rect.height > 0);
+        const reloadLabels = new Set(["click here to reload player", "reload player", "player neu laden", "klicke hier, um den player neu zu laden", "hier klicken, um den player neu zu laden"]);
+        const reloadButton = Array.from(document.querySelectorAll("button, [role=button], a"))
+            .map((element) => ({
+                element,
+                label: normalized(element.innerText || element.getAttribute("aria-label") || element.textContent || ""),
+                rect: element.getBoundingClientRect()
+            }))
+            .find((entry) => reloadLabels.has(entry.label) && entry.rect.width > 0 && entry.rect.height > 0);
         const videos = Array.from(document.querySelectorAll("video"))
             .map((video) => {
                 const rect = video.getBoundingClientRect();
@@ -454,13 +463,15 @@ class BrowserWindow:
             readyState: document.readyState,
             warning,
             manualVerification,
+            decodeError,
             startButton: startButton ? startButton.label : "",
+            reloadButton: reloadButton ? reloadButton.label : "",
             videos
         };
     })()"""
     _CLICK_WARNING_SCRIPT = r"""(() => {
         const body = document.body ? document.body.innerText : "";
-        const warning = /intended for certain audiences|may not be appropriate for all audiences|content classification labels|content warning|mature content|mature audiences|adult content|age.?restricted|18\s*\+|over 18|must be 18|confirm your age|verify your age|ab 18 jahren|altersbeschr.nkt|nicht f.r alle zielgruppen|f.r bestimmte zielgruppen|nur f.r erwachsene/i.test(body);
+        const warning = /intended for certain audiences|may not be appropriate for all audiences|content classification labels|content warning|mature content|mature audiences|adult content|age.?restricted|18\s*\+|18\s+or\s+older|18\s+oder\s+.+lter|mindestens 18|ber 18|over 18|must be 18|confirm your age|verify your age|ab 18 jahren|altersbeschr.nkt|nicht f.r alle zielgruppen|f.r bestimmte zielgruppen|nur f.r erwachsene/i.test(body);
         const manualVerification = /date of birth|k-id|facial scan|identity verification|government id|altersverifizierung|geburtsdatum|gesichtsscan|ausweis/i.test(body);
         if (!warning || manualVerification) return "";
         const normalized = (value) => value.replace(/\s+/g, " ").trim().toLowerCase();
@@ -474,6 +485,21 @@ class BrowserWindow:
         if (!button) return "";
         button.click();
         return normalized(button.innerText || button.getAttribute("aria-label") || button.textContent || "");
+    })()"""
+    _CLICK_PLAYER_RELOAD_SCRIPT = r"""(() => {
+        const body = document.body ? document.body.innerText : "";
+        if (!/error while decoding the video|error\s*#?3000|video error.*3000/i.test(body)) return "";
+        const normalize = (value) => value.replace(/\s+/g, " ").trim().toLowerCase();
+        const labels = new Set(["click here to reload player", "reload player", "player neu laden", "klicke hier, um den player neu zu laden", "hier klicken, um den player neu zu laden"]);
+        const button = Array.from(document.querySelectorAll("button, [role=button], a"))
+            .find((element) => {
+                const rect = element.getBoundingClientRect();
+                const label = normalize(element.innerText || element.getAttribute("aria-label") || element.textContent || "");
+                return labels.has(label) && rect.width > 0 && rect.height > 0;
+            });
+        if (!button) return "";
+        button.click();
+        return normalize(button.innerText || button.getAttribute("aria-label") || button.textContent || "");
     })()"""
 
     def __init__(self, channel: str) -> None:
@@ -620,6 +646,23 @@ class BrowserWindow:
             raise RuntimeError("Chromium hat keine Player-Prüfungsschnittstelle bereitgestellt.")
         return websocket_url
 
+    def _browser_websocket_url(self) -> str:
+        if self.debugging_port is None:
+            raise RuntimeError("Chromium-Playerprüfung ist nicht verfügbar.")
+        connection = http.client.HTTPConnection("127.0.0.1", self.debugging_port, timeout=2)
+        try:
+            connection.request("GET", "/json/version")
+            response = connection.getresponse()
+            if response.status != 200:
+                raise RuntimeError("Chromium hat keine Browser-Steuerverbindung bereitgestellt.")
+            info = json.loads(response.read())
+        finally:
+            connection.close()
+        websocket_url = info.get("webSocketDebuggerUrl")
+        if not isinstance(websocket_url, str):
+            raise RuntimeError("Chromium hat keine Browser-Steuerverbindung bereitgestellt.")
+        return websocket_url
+
     def _reload_page(self, devtools: DevToolsConnection, reason: str, now: float) -> None:
         if self.reload_count >= MAX_PLAYER_RELOADS:
             self._report_issue(
@@ -628,18 +671,78 @@ class BrowserWindow:
             )
             return
         devtools.call("Page.reload", {"ignoreCache": False})
+        self._record_recovery(reason, now, "Twitch-Seite")
+
+    def _record_recovery(self, reason: str, now: float, target: str) -> None:
         self.reload_count += 1
         self.opened_at = now
         self.last_video_progress_at = now
         self.last_video_time = None
         self.last_health_issue = "reloading"
         LOG.warning(
-            "Der Twitch-Player von %s reagiert nicht (%s); Seite wird neu geladen (%s/%s).",
+            "Der Twitch-Player von %s reagiert nicht (%s); %s wird neu geladen (%s/%s).",
             self.channel,
             reason,
+            target,
             self.reload_count,
             MAX_PLAYER_RELOADS,
         )
+
+    def _stop_browser_process(self, process: subprocess.Popen[bytes]) -> bool:
+        if self.debugging_port is not None and process.poll() is None:
+            try:
+                with DevToolsConnection(self._browser_websocket_url()) as devtools:
+                    devtools.call("Browser.close")
+            except Exception:
+                pass
+
+        try:
+            process.wait(timeout=8)
+        except subprocess.TimeoutExpired:
+            pass
+
+        try:
+            os.killpg(process.pid, 0)
+        except ProcessLookupError:
+            return process.poll() is not None
+        except OSError as exc:
+            LOG.warning("Browserprozess konnte nicht geprüft werden: %s", exc)
+            return False
+
+        try:
+            os.killpg(process.pid, signal.SIGTERM)
+        except ProcessLookupError:
+            return process.poll() is not None
+        except OSError as exc:
+            LOG.warning("Browser konnte nicht ordnungsgemäß geschlossen werden: %s", exc)
+            return False
+
+        deadline = time.monotonic() + 3
+        while time.monotonic() < deadline:
+            try:
+                os.killpg(process.pid, 0)
+            except ProcessLookupError:
+                return process.poll() is not None
+            time.sleep(0.25)
+
+        try:
+            os.killpg(process.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            return process.poll() is not None
+        except OSError as exc:
+            LOG.warning("Browser konnte nicht beendet werden: %s", exc)
+            return False
+        try:
+            process.wait(timeout=2)
+        except subprocess.TimeoutExpired:
+            pass
+        try:
+            os.killpg(process.pid, 0)
+        except ProcessLookupError:
+            return process.poll() is not None
+        except OSError:
+            return False
+        return False
 
     def _restart_window(self, reason: str, now: float) -> None:
         if self.reload_count >= MAX_PLAYER_RELOADS:
@@ -648,31 +751,13 @@ class BrowserWindow:
                 "Der Twitch-Player von %s hängt trotz erneuter Seitenaufrufe weiter. Bitte den Browser prüfen.",
             )
             return
-
         process = self.process
+        if process is not None and not self._stop_browser_process(process):
+            LOG.warning("Browserfenster von %s konnte nicht neu gestartet werden.", self.channel)
+            return
         self.process = None
         self.opened_this_live_wave = False
         self.debugging_port = None
-        if process is not None:
-            try:
-                os.killpg(process.pid, signal.SIGTERM)
-                process.wait(timeout=5)
-            except ProcessLookupError:
-                pass
-            except subprocess.TimeoutExpired:
-                try:
-                    os.killpg(process.pid, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
-                try:
-                    process.wait(timeout=2)
-                except subprocess.TimeoutExpired:
-                    pass
-            except OSError as exc:
-                LOG.warning("Browserfenster von %s konnte nicht neu gestartet werden: %s", self.channel, exc)
-                self.process = process
-                self.opened_this_live_wave = True
-                return
 
         self.reload_count += 1
         self.opened_at = now
@@ -710,21 +795,42 @@ class BrowserWindow:
                     return
 
                 if state.get("warning"):
-                    clicked = devtools.evaluate(self._CLICK_WARNING_SCRIPT)
-                    if isinstance(clicked, str) and clicked:
-                        self.last_health_issue = None
-                        self.opened_at = now
-                        self.last_video_progress_at = now
-                        self.last_video_time = None
-                        LOG.info("Twitch-Inhalts- oder 18+-Hinweis für %s bestätigt.", self.channel)
-                    else:
+                    if state.get("startButton"):
+                        clicked = devtools.evaluate(self._CLICK_WARNING_SCRIPT)
+                        if isinstance(clicked, str) and clicked:
+                            self.last_health_issue = None
+                            self.opened_at = now
+                            self.last_video_progress_at = now
+                            self.last_video_time = None
+                            LOG.info("Twitch-Inhalts- oder 18+-Hinweis für %s bestätigt.", self.channel)
+                            return
                         self._report_issue(
                             "warning-unconfirmed",
                             "Twitch zeigt für %s einen Inhaltshinweis; die Bestätigung wurde nicht sicher erkannt.",
                         )
-                    return
+                    elif not state.get("videos"):
+                        self._report_issue(
+                            "warning-unconfirmed",
+                            "Twitch zeigt für %s einen nicht unterstützten Inhaltshinweis; bitte im Browser prüfen.",
+                        )
 
                 videos = state.get("videos", [])
+                if state.get("decodeError") or any(
+                    isinstance(item, dict) and int(item.get("error", 0)) > 0 for item in videos
+                ):
+                    if self.reload_count >= MAX_PLAYER_RELOADS:
+                        self._report_issue(
+                            "reload-limit",
+                            "Der Twitch-Player von %s zeigt trotz erneuter Versuche weiter einen Decoderfehler.",
+                        )
+                        return
+                    clicked = devtools.evaluate(self._CLICK_PLAYER_RELOAD_SCRIPT) if state.get("decodeError") else ""
+                    if isinstance(clicked, str) and clicked:
+                        self._record_recovery("Decoderfehler", now, "Twitch-Player")
+                    else:
+                        self._reload_page(devtools, "Decoderfehler", now)
+                    return
+
                 if state.get("readyState") != "complete" or not videos:
                     if now - self.opened_at >= PAGE_LOAD_TIMEOUT_SECONDS:
                         self._reload_page(devtools, "Twitch-Seite oder Videoplayer wurde nicht geladen", now)
@@ -736,13 +842,6 @@ class BrowserWindow:
                     default=None,
                 )
                 if video is None:
-                    return
-
-                if video.get("paused"):
-                    self._report_issue(
-                        "player-paused",
-                        "Der Twitch-Player von %s ist pausiert; automatische Wiedergabe wird nicht erzwungen.",
-                    )
                     return
 
                 current_time = float(video.get("currentTime", 0))
@@ -759,9 +858,16 @@ class BrowserWindow:
                     self.last_video_time = current_time
                     self.last_video_progress_at = now
 
-                if video.get("error") or int(video.get("readyState", 0)) < 2:
+                if int(video.get("readyState", 0)) < 2:
                     if now - self.last_video_progress_at >= PLAYER_STALL_SECONDS:
-                        self._reload_page(devtools, "Videowiedergabe blieb stehen", now)
+                        self._reload_page(devtools, "Videoplayer erhält keine Videodaten", now)
+                    return
+
+                if video.get("paused"):
+                    self._report_issue(
+                        "player-paused",
+                        "Der Twitch-Player von %s ist pausiert; automatische Wiedergabe wird nicht erzwungen.",
+                    )
                     return
 
                 if now - self.last_video_progress_at >= PLAYER_STALL_SECONDS:
@@ -776,50 +882,22 @@ class BrowserWindow:
 
     def close(self) -> None:
         process = self.process
+        stopped = process is None or self._stop_browser_process(process)
         self.process = None
         self.opened_this_live_wave = False
         self.missing_display_reported = False
-        self.debugging_port = None
         self.opened_at = 0.0
         self.last_video_progress_at = 0.0
         self.last_video_time = None
         self.reload_count = 0
         self.last_health_issue = None
 
-        if process is None:
-            return
-
-        try:
-            os.killpg(process.pid, signal.SIGTERM)
-        except ProcessLookupError:
-            return
-        except OSError as exc:
-            LOG.warning("Browser konnte nicht ordnungsgemäß geschlossen werden: %s", exc)
-            return
-
-        try:
-            process.wait(timeout=8)
-        except subprocess.TimeoutExpired:
-            pass
-
-        try:
-            os.killpg(process.pid, 0)
-        except ProcessLookupError:
-            LOG.info("Twitch-Browserfenster geschlossen.")
-            return
-        except OSError as exc:
-            LOG.warning("Schließstatus des Browsers konnte nicht geprüft werden: %s", exc)
-            return
-
-        try:
-            os.killpg(process.pid, signal.SIGKILL)
-        except ProcessLookupError:
-            pass
-        try:
-            process.wait(timeout=2)
-        except subprocess.TimeoutExpired:
-            pass
-        LOG.info("Twitch-Browserfenster geschlossen.")
+        self.debugging_port = None
+        if process is not None:
+            if stopped:
+                LOG.info("Twitch-Browserfenster geschlossen.")
+            else:
+                LOG.warning("Twitch-Browserfenster von %s konnte nicht vollständig geschlossen werden.", self.channel)
 
 
 def main() -> int:
